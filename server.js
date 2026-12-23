@@ -477,6 +477,47 @@ const BLOCKED_PATTERNS = [
   /(https?:\/\/[^\s]+){2,}/i
 ];
 
+const AUTO_FLAG_LINK_RE = /(https?:\/\/[^\s]+|\bwww\.[^\s]+|\b(?:t\.me|wa\.me|bit\.ly|tinyurl\.com|instagram\.com|facebook\.com|fb\.com|snapchat\.com|telegram\.me)\/[^\s]*|\b[a-z0-9-]+\.(?:com|net|org|xyz|live|online|website|site|shop|info|top|me|gg|io|bd)\b)/i;
+const AUTO_FLAG_PHONE_RE = /(?:\+?88[\s.-]?)?01[3-9]\d[\s.-]?\d{3}[\s.-]?\d{4}\b|\b(?:\+?\d[\s.-]?){10,14}\b/;
+
+function createAutoReport(room, senderSocketId, senderState, partnerState, reason) {
+  if (!room || !senderState) return;
+  const now = Date.now();
+  // Deduplicate same room + reason within 2 minutes, just refresh messages
+  const existing = reportedIncidents.find(
+    (r) => r.roomId === senderState.roomId && r.reason === reason && now - r.timestamp < 120000
+  );
+  const snapshotMsgs = Array.isArray(room.recentMessages)
+    ? room.recentMessages.map((m) => ({
+        role: m.senderSocketId === senderSocketId ? 'reported' : 'reporter',
+        text: m.text,
+        timestamp: m.timestamp
+      }))
+    : [];
+
+  if (existing) {
+    existing.messages = snapshotMsgs;
+    existing.timestamp = now;
+    return;
+  }
+
+  reportedIncidents.unshift({
+    id: `auto_${now}_${Math.random().toString(36).slice(2, 6)}`,
+    roomId: senderState.roomId || '',
+    reason,
+    reportedIp: senderState.ip || 'unknown',
+    reportedCountry: senderState.country || 'Global',
+    reporterIp: partnerState ? partnerState.ip : 'system',
+    reporterCountry: (partnerState && partnerState.country) || 'Auto-Filter',
+    timestamp: now,
+    status: 'open',
+    messages: snapshotMsgs
+  });
+  if (reportedIncidents.length > MAX_REPORT_HISTORY) {
+    reportedIncidents.pop();
+  }
+}
+
 const regionNameDisplay = new Intl.DisplayNames(['en'], { type: 'region' });
 
 function countryCodeToFlag(code) {
@@ -980,6 +1021,14 @@ io.on('connection', (socket) => {
       });
       if (room.recentMessages.length > MAX_ROOM_BUFFER_MSGS) {
         room.recentMessages.shift();
+      }
+
+      // Auto-flag phone numbers or links to Admin Reports queue for safety review
+      const partnerState = userState.get(state.partnerId);
+      if (AUTO_FLAG_LINK_RE.test(text)) {
+        createAutoReport(room, socket.id, state, partnerState, 'auto_link');
+      } else if (AUTO_FLAG_PHONE_RE.test(text)) {
+        createAutoReport(room, socket.id, state, partnerState, 'auto_phone');
       }
     }
 
