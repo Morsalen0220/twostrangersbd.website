@@ -479,6 +479,7 @@ const BLOCKED_PATTERNS = [
 
 const AUTO_FLAG_LINK_RE = /(https?:\/\/[^\s]+|\bwww\.[^\s]+|\b(?:t\.me|wa\.me|bit\.ly|tinyurl\.com|instagram\.com|facebook\.com|fb\.com|snapchat\.com|telegram\.me)\/[^\s]*|\b[a-z0-9-]+\.(?:com|net|org|xyz|live|online|website|site|shop|info|top|me|gg|io|bd)\b)/i;
 const AUTO_FLAG_PHONE_RE = /(?:\+?88[\s.-]?)?01[3-9]\d[\s.-]?\d{3}[\s.-]?\d{4}\b|\b(?:\+?\d[\s.-]?){10,14}\b/;
+const AUTO_FLAG_SOCIAL_RE = /\b(whatsapp|whats\s*app|wapp|wp|instagram|insta|ig|facebook|fb|messenger|tiktok|tik\s*tok|telegram|tg|snapchat|snap|imo|viber|discord|skype|wechat|signal|twitter|youtube)\b|@[a-z0-9._]{3,}/i;
 
 function createAutoReport(room, senderSocketId, senderState, partnerState, reason) {
   if (!room || !senderState) return;
@@ -1023,12 +1024,14 @@ io.on('connection', (socket) => {
         room.recentMessages.shift();
       }
 
-      // Auto-flag phone numbers or links to Admin Reports queue for safety review
+      // Auto-flag phone numbers, links, or social media mentions to Admin Reports queue
       const partnerState = userState.get(state.partnerId);
       if (AUTO_FLAG_LINK_RE.test(text)) {
         createAutoReport(room, socket.id, state, partnerState, 'auto_link');
       } else if (AUTO_FLAG_PHONE_RE.test(text)) {
         createAutoReport(room, socket.id, state, partnerState, 'auto_phone');
+      } else if (AUTO_FLAG_SOCIAL_RE.test(text)) {
+        createAutoReport(room, socket.id, state, partnerState, 'auto_social');
       }
     }
 
