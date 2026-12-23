@@ -1,0 +1,13 @@
+{
+  "name": "twostrangersbd-website",
+  "version": "1.0.0",
+  "description": "Two Strangers BD Website — Anonymous 1-on-1 random text chat for Bangladesh and worldwide",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "socket.io": "^4.8.1"
+  }
+}
