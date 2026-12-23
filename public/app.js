@@ -791,6 +791,13 @@
     }
   });
 
+  socket.on('admin_announcement', (data = {}) => {
+    if (!data || !data.message) return;
+    if (chatState === 'connected' || chatState === 'disconnected') {
+      appendSystemMessage(`📢 Notice: ${data.message}`, 'accent');
+    }
+  });
+
   // Navigation & Setup listeners
   const openSetup = () => {
     chatState = 'setup';

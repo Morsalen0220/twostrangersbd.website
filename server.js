@@ -79,6 +79,7 @@ const renderedIndexHtml = rawIndexHtml
   .replace('<!-- AD_SLOT_1 -->', adSlot1Snippet);
 
 app.set('trust proxy', 1);
+app.use(express.json({ limit: '16kb' }));
 
 // ============================================================
 // PERSISTENT REAL VISITOR COUNTER (WebSocket-based, survives deploys & CF cache)
@@ -204,12 +205,18 @@ app.get('/admin', (_req, res) => {
   res.sendFile(path.join(__dirname, 'public', 'admin.html'));
 });
 
-app.get('/api/admin/stats', (req, res) => {
+function requireAdminPin(req, res) {
   res.setHeader('Cache-Control', 'no-store');
   const pin = String(req.headers['x-admin-pin'] || '').trim();
   if (pin !== ADMIN_PIN) {
-    return res.status(401).json({ error: 'Invalid PIN' });
+    res.status(401).json({ error: 'Invalid PIN' });
+    return false;
   }
+  return true;
+}
+
+app.get('/api/admin/stats', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
 
   const now = Date.now();
   let quietZoneActive = 0;
@@ -227,6 +234,8 @@ app.get('/api/admin/stats', (req, res) => {
     todayUniqueIps.clear();
   }
 
+  const openReportsCount = reportedIncidents.filter((r) => r.status === 'open').length;
+
   return res.json({
     realOnline: io.engine.clientsCount,
     displayedOnline: getDisplayedOnlineCount(),
@@ -239,9 +248,153 @@ app.get('/api/admin/stats', (req, res) => {
     waitingGlobal,
     waitingBD,
     quietZoneActive,
+    openReportsCount,
     uptimeSeconds: Math.floor(process.uptime()),
     memoryMB: Math.round(process.memoryUsage().rss / (1024 * 1024))
   });
+});
+
+app.get('/api/admin/reports', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const list = q
+    ? reportedIncidents.filter((r) => {
+        const hay = [
+          r.id,
+          r.roomId,
+          r.reason,
+          r.reportedIp,
+          r.reporterIp,
+          r.reportedCountry,
+          r.reporterCountry,
+          r.status,
+          ...r.messages.map((m) => m.text)
+        ]
+          .join(' ')
+          .toLowerCase();
+        return hay.includes(q);
+      })
+    : reportedIncidents;
+  return res.json({ reports: list });
+});
+
+app.post('/api/admin/reports/:id/resolve', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const item = reportedIncidents.find((r) => r.id === req.params.id);
+  if (!item) return res.status(404).json({ error: 'Report not found' });
+  const status = req.body && req.body.status === 'banned' ? 'banned' : 'dismissed';
+  item.status = status;
+  return res.json({ ok: true, report: item });
+});
+
+app.get('/api/admin/rooms', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const now = Date.now();
+  const rooms = [];
+  for (const [roomId, room] of activeRooms.entries()) {
+    const users = (room.users || []).map((sid) => {
+      const st = userState.get(sid);
+      return {
+        ip: st ? st.ip : 'unknown',
+        country: st && st.country ? st.country : 'Global',
+        region: st ? st.region : 'bd'
+      };
+    });
+    const entry = {
+      roomId,
+      createdAt: room.createdAt,
+      durationSeconds: Math.max(0, Math.floor((now - room.createdAt) / 1000)),
+      msgCount: room.msgCount || 0,
+      users
+    };
+    if (!q) {
+      rooms.push(entry);
+    } else {
+      const hay = [roomId, ...users.map((u) => `${u.ip} ${u.country} ${u.region}`)].join(' ').toLowerCase();
+      if (hay.includes(q)) rooms.push(entry);
+    }
+  }
+  rooms.sort((a, b) => b.createdAt - a.createdAt);
+  return res.json({ rooms });
+});
+
+app.post('/api/admin/rooms/:roomId/end', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const room = activeRooms.get(req.params.roomId);
+  if (!room) return res.status(404).json({ error: 'Room not found' });
+  const firstUser = room.users && room.users[0];
+  if (firstUser) {
+    leaveCurrentRoom(firstUser, true, 'stranger_left');
+    const firstSock = io.sockets.sockets.get(firstUser);
+    if (firstSock) firstSock.emit('partner_disconnected', { reason: 'stranger_left' });
+  } else {
+    activeRooms.delete(req.params.roomId);
+  }
+  return res.json({ ok: true });
+});
+
+app.get('/api/admin/bans', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const q = String(req.query.q || '').trim().toLowerCase();
+  const now = Date.now();
+  const bans = [];
+  for (const [ip, rec] of ipModeration.entries()) {
+    if (rec.quietUntil > now) {
+      if (!q || ip.toLowerCase().includes(q)) {
+        bans.push({
+          ip,
+          reports: rec.reports || 0,
+          remainingSeconds: Math.ceil((rec.quietUntil - now) / 1000),
+          until: rec.quietUntil
+        });
+      }
+    }
+  }
+  bans.sort((a, b) => b.remainingSeconds - a.remainingSeconds);
+  return res.json({ bans });
+});
+
+app.post('/api/admin/ban', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const ip = String((req.body && req.body.ip) || '').trim();
+  if (!ip) return res.status(400).json({ error: 'IP required' });
+  const minutes = Math.max(1, Math.min(43200, Number((req.body && req.body.minutes) || 60)));
+  const durationMs = minutes * 60 * 1000;
+  const rec = getModerationRecord(ip);
+  rec.quietUntil = Date.now() + durationMs;
+  rec.reports = Math.max(rec.reports, REPORTS_FOR_QUIET_ZONE);
+
+  // Immediately disconnect active sockets from this IP
+  for (const [sid, st] of userState.entries()) {
+    if (st.ip === ip) {
+      removeFromQueue(sid);
+      leaveCurrentRoom(sid, true, 'stranger_removed');
+      const s = io.sockets.sockets.get(sid);
+      if (s) s.emit('quiet_zone', { remainingMs: durationMs });
+    }
+  }
+  return res.json({ ok: true, ip, minutes });
+});
+
+app.post('/api/admin/unban', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const ip = String((req.body && req.body.ip) || '').trim();
+  if (!ip) return res.status(400).json({ error: 'IP required' });
+  const rec = ipModeration.get(ip);
+  if (rec) {
+    rec.quietUntil = 0;
+    rec.reports = 0;
+  }
+  return res.json({ ok: true, ip });
+});
+
+app.post('/api/admin/broadcast', (req, res) => {
+  if (!requireAdminPin(req, res)) return;
+  const message = String((req.body && req.body.message) || '').trim().slice(0, 280);
+  if (!message) return res.status(400).json({ error: 'Message required' });
+  io.emit('admin_announcement', { message, timestamp: Date.now() });
+  return res.json({ ok: true, deliveredTo: io.engine.clientsCount });
 });
 
 app.get('/ads.txt', (_req, res) => {
@@ -308,6 +461,9 @@ const waitingQueue = [];
 const activeRooms = new Map();
 const userState = new Map();
 const ipModeration = new Map();
+const reportedIncidents = []; // Only populated when a user explicitly submits a Report (max 60 in memory)
+const MAX_REPORT_HISTORY = 60;
+const MAX_ROOM_BUFFER_MSGS = 25;
 
 const QUIET_ZONE_DURATION_MS = 5 * 60 * 1000;
 const REPORTS_FOR_QUIET_ZONE = 3;
@@ -512,7 +668,9 @@ function tryMatch(entry) {
 
   activeRooms.set(roomId, {
     users: [entry.socketId, partner.socketId],
-    createdAt: Date.now()
+    createdAt: Date.now(),
+    msgCount: 0,
+    recentMessages: []
   });
 
   const stateA = userState.get(entry.socketId);
@@ -810,6 +968,21 @@ io.on('connection', (socket) => {
       return;
     }
 
+    const room = activeRooms.get(state.roomId);
+    if (room) {
+      room.msgCount = (room.msgCount || 0) + 1;
+      if (!Array.isArray(room.recentMessages)) room.recentMessages = [];
+      room.recentMessages.push({
+        senderSocketId: socket.id,
+        senderIp: state.ip,
+        text,
+        timestamp: now
+      });
+      if (room.recentMessages.length > MAX_ROOM_BUFFER_MSGS) {
+        room.recentMessages.shift();
+      }
+    }
+
     const messageData = { text, timestamp: now };
     partnerSocket.emit('receive_message', messageData);
     socket.emit('message_ack', { clientMsgId, timestamp: now });
@@ -834,6 +1007,33 @@ io.on('connection', (socket) => {
     const partnerId = state.partnerId;
     const partnerState = userState.get(partnerId);
     const reason = String(payload.reason || 'other').slice(0, 40);
+    const room = state.roomId ? activeRooms.get(state.roomId) : null;
+
+    // Save a moderation snapshot of the reported chat so admin can verify & take action
+    const snapshotMsgs =
+      room && Array.isArray(room.recentMessages)
+        ? room.recentMessages.map((m) => ({
+            role: m.senderSocketId === socket.id ? 'reporter' : 'reported',
+            text: m.text,
+            timestamp: m.timestamp
+          }))
+        : [];
+
+    reportedIncidents.unshift({
+      id: `rep_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      roomId: state.roomId || '',
+      reason,
+      reportedIp: partnerState ? partnerState.ip : 'unknown',
+      reportedCountry: (partnerState && partnerState.country) || 'Global',
+      reporterIp: state.ip,
+      reporterCountry: state.country || 'Global',
+      timestamp: Date.now(),
+      status: 'open',
+      messages: snapshotMsgs
+    });
+    if (reportedIncidents.length > MAX_REPORT_HISTORY) {
+      reportedIncidents.pop();
+    }
 
     if (partnerState) {
       const rec = getModerationRecord(partnerState.ip);
